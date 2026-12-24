@@ -1,5 +1,6 @@
 use crate::api::gog;
-use crate::api::gog::stats::{FieldValue, Stat, saturate_i64_to_protocol_i32};
+use crate::api::gog::stats::{FieldValue, Stat};
+use crate::api::gog::stats_int::saturate_i64_to_protocol_i32;
 use crate::api::handlers::context::HandlerContext;
 use crate::api::structs::{DataSource, IDType, UserInfo};
 use crate::db::gameplay::{set_stat_float, set_stat_int};
