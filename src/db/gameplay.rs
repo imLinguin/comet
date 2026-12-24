@@ -1,6 +1,6 @@
 use crate::api::gog::achievements::Achievement;
 use crate::api::gog::leaderboards::LeaderboardDefinition;
-use crate::api::gog::stats::{FieldValue, Stat};
+use crate::api::gog::stats::{FieldValue, Stat, saturate_i64_to_protocol_i32};
 use crate::api::handlers::context::HandlerContext;
 use crate::api::structs::{AchievementData, DataSource};
 use crate::paths;
@@ -20,6 +20,30 @@ CREATE TABLE IF NOT EXISTS `int_statistic` (`id` INTEGER REFERENCES statistic ( 
 CREATE TABLE IF NOT EXISTS `float_statistic` (`id` INTEGER REFERENCES statistic ( id ) NOT NULL UNIQUE,`value` REAL NOT NULL DEFAULT 0,`default_value` REAL NOT NULL DEFAULT 0,`min_value` REAL,`max_value` REAL,`max_change` REAL,`window` REAL DEFAULT NULL);
 CREATE TABLE IF NOT EXISTS `database_info` (`key` TEXT PRIMARY KEY NOT NULL,`value` TEXT NOT NULL);
 "#;
+
+fn protocol_i32_from_row(row: &SqliteRow, column: &str) -> Result<i32, Error> {
+    let value: i64 = row.try_get(column)?;
+    let saturated = saturate_i64_to_protocol_i32(value);
+    if i64::from(saturated) != value {
+        log::warn!(
+            "Saturating database integer statistic column {column} value {value} to {saturated} to fit GOG Galaxy int32 protocol"
+        );
+    }
+    Ok(saturated)
+}
+
+fn optional_protocol_i32_from_row(row: &SqliteRow, column: &str) -> Result<Option<i32>, Error> {
+    let value: Option<i64> = row.try_get(column)?;
+    Ok(value.map(|raw| {
+        let saturated = saturate_i64_to_protocol_i32(raw);
+        if i64::from(saturated) != raw {
+            log::warn!(
+                "Saturating database integer statistic column {column} value {raw} to {saturated} to fit GOG Galaxy int32 protocol"
+            );
+        }
+        saturated
+    }))
+}
 
 pub async fn setup_connection(client_id: &str, user_id: &str) -> Result<SqlitePool, Error> {
     let databases_path = paths::GAMEPLAY_STORAGE.join(client_id).join(user_id);
@@ -66,6 +90,13 @@ pub async fn get_statistics(
     only_changed: bool,
 ) -> Result<DataSource<Vec<Stat>>, Error> {
     let database = context.db_connection().await;
+    load_statistics(&database, only_changed).await
+}
+
+async fn load_statistics(
+    database: &SqlitePool,
+    only_changed: bool,
+) -> Result<DataSource<Vec<Stat>>, Error> {
     let mut connection = database.acquire().await?;
     let mut stats: Vec<Stat> = Vec::new();
     let int_stats = sqlx::query(
@@ -92,15 +123,15 @@ pub async fn get_statistics(
     .await?;
 
     for int_stat in int_stats {
-        let id: i64 = int_stat.try_get("id").unwrap();
-        let key: String = int_stat.try_get("key").unwrap();
-        let increment_only: u8 = int_stat.try_get("increment_only").unwrap();
+        let id: i64 = int_stat.try_get("id")?;
+        let key: String = int_stat.try_get("key")?;
+        let increment_only: u8 = int_stat.try_get("increment_only")?;
         let values = FieldValue::Int {
-            value: int_stat.try_get("value").unwrap(),
-            default_value: int_stat.try_get("default_value").unwrap(),
-            min_value: int_stat.try_get("min_value").unwrap(),
-            max_value: int_stat.try_get("max_value").unwrap(),
-            max_change: int_stat.try_get("max_change").unwrap(),
+            value: protocol_i32_from_row(&int_stat, "value")?,
+            default_value: Some(protocol_i32_from_row(&int_stat, "default_value")?),
+            min_value: optional_protocol_i32_from_row(&int_stat, "min_value")?,
+            max_value: optional_protocol_i32_from_row(&int_stat, "max_value")?,
+            max_change: optional_protocol_i32_from_row(&int_stat, "max_change")?,
         };
         let new_stat = Stat::new(id.to_string(), key, None, increment_only == 1, values);
         stats.push(new_stat)
@@ -680,4 +711,131 @@ pub async fn set_session_time(context: &HandlerContext, time_sum: u32) -> Result
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::gog::stats::parse_stats_response_json;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn memory_db() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::query(SETUP_QUERY)
+            .execute(&pool)
+            .await
+            .expect("schema setup");
+        pool
+    }
+
+    fn overflowing_stats_payload() -> &'static str {
+        r#"{
+            "total_count": 1,
+            "items": [{
+                "stat_id": "42",
+                "stat_key": "distance",
+                "window": null,
+                "increment_only": false,
+                "type": "int",
+                "value": 7,
+                "min_value": 0,
+                "max_value": 100000000000,
+                "max_change": 100000000000,
+                "default_value": 0
+            }]
+        }"#
+    }
+
+    #[tokio::test]
+    async fn stores_and_loads_saturated_overflowing_int_stats() {
+        let pool = memory_db().await;
+        let stats = parse_stats_response_json(overflowing_stats_payload()).unwrap();
+        set_statistics(pool.clone(), &stats).await.unwrap();
+
+        let loaded = load_statistics(&pool, false).await.unwrap().into_inner();
+        assert_eq!(loaded.len(), 1);
+        match loaded[0].values() {
+            FieldValue::Int {
+                value,
+                min_value,
+                max_value,
+                max_change,
+                default_value,
+            } => {
+                assert_eq!(*value, 7);
+                assert_eq!(*min_value, Some(0));
+                assert_eq!(*max_value, Some(i32::MAX));
+                assert_eq!(*max_change, Some(i32::MAX));
+                assert_eq!(*default_value, Some(0));
+            }
+            other => panic!("expected int stat, got {other:?}"),
+        }
+
+        let stored_max: i64 = sqlx::query_scalar("SELECT max_value FROM int_statistic WHERE id=42")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored_max, i64::from(i32::MAX));
+    }
+
+    #[tokio::test]
+    async fn saturates_oversized_integers_already_stored_in_sqlite() {
+        let pool = memory_db().await;
+        sqlx::query(
+            "INSERT INTO statistic VALUES (42, 'distance', 'INT', 0, 0);
+             INSERT INTO int_statistic VALUES (42, 100000000000, -100000000000, -100000000000, 100000000000, 4294967295);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let loaded = load_statistics(&pool, false).await.unwrap().into_inner();
+        match loaded[0].values() {
+            FieldValue::Int {
+                value,
+                min_value,
+                max_value,
+                max_change,
+                default_value,
+            } => {
+                assert_eq!(*value, i32::MAX);
+                assert_eq!(*default_value, Some(i32::MIN));
+                assert_eq!(*min_value, Some(i32::MIN));
+                assert_eq!(*max_value, Some(i32::MAX));
+                assert_eq!(*max_change, Some(i32::MAX));
+            }
+            other => panic!("expected int stat, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_integer_columns_can_store_values_beyond_i32() {
+        let pool = memory_db().await;
+        sqlx::query(
+            "INSERT INTO statistic VALUES (1, 'distance', 'INT', 0, 0);
+             INSERT INTO int_statistic VALUES (1, 0, 0, 0, 100000000000, NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stored: i64 = sqlx::query_scalar("SELECT max_value FROM int_statistic WHERE id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 100000000000);
+
+        let decoded_as_i32 =
+            sqlx::query_scalar::<_, i32>("SELECT max_value FROM int_statistic WHERE id=1")
+                .fetch_one(&pool)
+                .await;
+        assert!(
+            decoded_as_i32.is_err(),
+            "sqlx should reject decoding 100000000000 as i32"
+        );
+    }
 }
