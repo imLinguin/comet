@@ -92,15 +92,15 @@ pub async fn get_statistics(
     .await?;
 
     for int_stat in int_stats {
-        let id: i64 = int_stat.try_get("id").unwrap();
-        let key: String = int_stat.try_get("key").unwrap();
-        let increment_only: u8 = int_stat.try_get("increment_only").unwrap();
+        let id: i64 = int_stat.try_get("id")?;
+        let key: String = int_stat.try_get("key")?;
+        let increment_only: u8 = int_stat.try_get("increment_only")?;
         let values = FieldValue::Int {
-            value: int_stat.try_get("value").unwrap(),
-            default_value: int_stat.try_get("default_value").unwrap(),
-            min_value: int_stat.try_get("min_value").unwrap(),
-            max_value: int_stat.try_get("max_value").unwrap(),
-            max_change: int_stat.try_get("max_change").unwrap(),
+            value: int_stat.try_get("value")?,
+            default_value: int_stat.try_get("default_value")?,
+            min_value: int_stat.try_get("min_value")?,
+            max_value: int_stat.try_get("max_value")?,
+            max_change: int_stat.try_get("max_change")?,
         };
         let new_stat = Stat::new(id.to_string(), key, None, increment_only == 1, values);
         stats.push(new_stat)
@@ -245,7 +245,7 @@ pub async fn set_stat_float(
 
     Ok(())
 }
-pub async fn set_stat_int(context: &HandlerContext, stat_id: i64, value: i32) -> Result<(), Error> {
+pub async fn set_stat_int(context: &HandlerContext, stat_id: i64, value: i64) -> Result<(), Error> {
     let database = context.db_connection().await;
     let mut connection = database.acquire().await?;
 

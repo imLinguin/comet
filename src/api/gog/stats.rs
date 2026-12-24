@@ -5,16 +5,23 @@ use derive_getters::Getters;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+use super::stats_int::{deserialize_json_i64, deserialize_optional_json_i64};
+
 #[derive(Deserialize, Debug)]
 #[serde(tag = "type")]
 #[serde(rename_all = "lowercase")]
 pub enum FieldValue {
     Int {
-        value: i32,
-        min_value: Option<i32>,
-        max_value: Option<i32>,
-        max_change: Option<i32>,
-        default_value: Option<i32>,
+        #[serde(deserialize_with = "deserialize_json_i64")]
+        value: i64,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        min_value: Option<i64>,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        max_value: Option<i64>,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        max_change: Option<i64>,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        default_value: Option<i64>,
     },
     Float {
         value: f32,
@@ -103,7 +110,7 @@ pub async fn fetch_stats(
 #[serde(untagged)]
 enum UpdateStatRequestValueType {
     Float(f32),
-    Int(i32),
+    Int(i64),
 }
 
 #[derive(Serialize)]

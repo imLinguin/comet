@@ -1,5 +1,6 @@
 use crate::api::gog;
-use crate::api::gog::stats::FieldValue;
+use crate::api::gog::stats::{FieldValue, Stat};
+use crate::api::gog::stats_int::saturate_i64_to_protocol_i32;
 use crate::api::handlers::context::HandlerContext;
 use crate::api::structs::{DataSource, IDType, UserInfo};
 use crate::db::gameplay::{set_stat_float, set_stat_int};
@@ -246,6 +247,103 @@ async fn auth_info_request(
     })
 }
 
+fn protocol_i32_for_user_stat(stat_key: &str, field: &str, value: i64) -> i32 {
+    let clamped = saturate_i64_to_protocol_i32(value);
+    if i64::from(clamped) != value {
+        warn!(
+            "Clamping integer statistic {stat_key}.{field} from {value} to {clamped} for GOG Galaxy int32 IPC"
+        );
+    }
+    clamped
+}
+
+fn user_stat_to_proto(stat: &Stat) -> get_user_stats_response::UserStat {
+    let mut proto_stat = get_user_stats_response::UserStat::new();
+    let value_type = match stat.values() {
+        FieldValue::Int { .. } => VALUE_TYPE_INT,
+        FieldValue::Float { .. } => VALUE_TYPE_FLOAT,
+        FieldValue::Avgrate { .. } => VALUE_TYPE_AVGRATE,
+    };
+    proto_stat.set_stat_id(stat.stat_id().parse().unwrap());
+    proto_stat.set_key(stat.stat_key().to_owned());
+    proto_stat.set_value_type(value_type);
+    proto_stat.set_increment_only(stat.increment_only().to_owned());
+    if let Some(window) = stat.window() {
+        proto_stat.set_window_size(window.to_owned());
+    }
+
+    match stat.values() {
+        FieldValue::Int {
+            value,
+            default_value,
+            min_value,
+            max_value,
+            max_change,
+        } => {
+            let key = stat.stat_key();
+            proto_stat.set_int_value(protocol_i32_for_user_stat(key, "value", *value));
+            if let Some(default_value) = default_value {
+                proto_stat.set_int_default_value(protocol_i32_for_user_stat(
+                    key,
+                    "default_value",
+                    *default_value,
+                ));
+            }
+            if let Some(min_value) = min_value {
+                proto_stat.set_int_min_value(protocol_i32_for_user_stat(
+                    key,
+                    "min_value",
+                    *min_value,
+                ));
+            }
+            if let Some(max_value) = max_value {
+                proto_stat.set_int_max_value(protocol_i32_for_user_stat(
+                    key,
+                    "max_value",
+                    *max_value,
+                ));
+            }
+            if let Some(max_change) = max_change {
+                proto_stat.set_int_max_change(protocol_i32_for_user_stat(
+                    key,
+                    "max_change",
+                    *max_change,
+                ));
+            }
+        }
+        FieldValue::Float {
+            value,
+            default_value,
+            min_value,
+            max_value,
+            max_change,
+        }
+        | FieldValue::Avgrate {
+            value,
+            default_value,
+            min_value,
+            max_value,
+            max_change,
+        } => {
+            proto_stat.set_float_value(value.to_owned());
+            if let Some(default_value) = default_value {
+                proto_stat.set_float_default_value(default_value.to_owned());
+            }
+            if let Some(min_value) = min_value {
+                proto_stat.set_float_min_value(min_value.to_owned());
+            }
+            if let Some(max_value) = max_value {
+                proto_stat.set_float_max_value(max_value.to_owned());
+            }
+            if let Some(max_change) = max_change {
+                proto_stat.set_float_max_change(max_change.to_owned());
+            }
+        }
+    }
+
+    proto_stat
+}
+
 async fn get_user_stats(
     _payload: &ProtoPayload,
     context: &HandlerContext,
@@ -292,73 +390,7 @@ async fn get_user_stats(
     let mut content = GetUserStatsResponse::new();
 
     for stat in stats {
-        let mut proto_stat = get_user_stats_response::UserStat::new();
-        let value_type = match stat.values() {
-            FieldValue::Int { .. } => VALUE_TYPE_INT,
-            FieldValue::Float { .. } => VALUE_TYPE_FLOAT,
-            FieldValue::Avgrate { .. } => VALUE_TYPE_AVGRATE,
-        };
-        proto_stat.set_stat_id(stat.stat_id().parse().unwrap());
-        proto_stat.set_key(stat.stat_key().to_owned());
-        proto_stat.set_value_type(value_type);
-        proto_stat.set_increment_only(stat.increment_only().to_owned());
-        if let Some(window) = stat.window() {
-            proto_stat.set_window_size(window.to_owned());
-        }
-
-        match stat.values() {
-            FieldValue::Int {
-                value,
-                default_value,
-                min_value,
-                max_value,
-                max_change,
-            } => {
-                proto_stat.set_int_value(value.to_owned());
-                if let Some(default_value) = default_value {
-                    proto_stat.set_int_default_value(default_value.to_owned());
-                }
-                if let Some(min_value) = min_value {
-                    proto_stat.set_int_min_value(min_value.to_owned());
-                }
-                if let Some(max_value) = max_value {
-                    proto_stat.set_int_max_value(max_value.to_owned());
-                }
-                if let Some(max_change) = max_change {
-                    proto_stat.set_int_max_change(max_change.to_owned());
-                }
-            }
-            FieldValue::Float {
-                value,
-                default_value,
-                min_value,
-                max_value,
-                max_change,
-            }
-            | FieldValue::Avgrate {
-                value,
-                default_value,
-                min_value,
-                max_value,
-                max_change,
-            } => {
-                proto_stat.set_float_value(value.to_owned());
-                if let Some(default_value) = default_value {
-                    proto_stat.set_float_default_value(default_value.to_owned());
-                }
-                if let Some(min_value) = min_value {
-                    proto_stat.set_float_min_value(min_value.to_owned());
-                }
-                if let Some(max_value) = max_value {
-                    proto_stat.set_float_max_value(max_value.to_owned());
-                }
-                if let Some(max_change) = max_change {
-                    proto_stat.set_float_max_change(max_change.to_owned());
-                }
-            }
-        }
-
-        content.user_stats.push(proto_stat);
+        content.user_stats.push(user_stat_to_proto(&stat));
     }
     let content_buffer = content.write_to_bytes().unwrap();
     header.set_size(content_buffer.len().try_into().unwrap());
@@ -390,7 +422,7 @@ async fn update_user_stat(
                 .map_err(MessageHandlingError::db)?;
         }
         VALUE_TYPE_INT => {
-            let value = request_data.int_value();
+            let value = i64::from(request_data.int_value());
             set_stat_int(context, stat_id, value)
                 .await
                 .map_err(MessageHandlingError::db)?;
@@ -412,8 +444,8 @@ async fn update_user_stat(
                     .is_ok_and(|val| val <= request_data.float_value()),
                 VALUE_TYPE_INT => workaround
                     .threshold
-                    .parse::<i32>()
-                    .is_ok_and(|val| val <= request_data.int_value()),
+                    .parse::<i64>()
+                    .is_ok_and(|val| val <= i64::from(request_data.int_value())),
                 VALUE_TYPE_UNDEFINED => false,
             };
             log::debug!("Checking workaround for {stat_key}, matching: {matching}");
