@@ -1,6 +1,6 @@
 use crate::api::gog::achievements::Achievement;
 use crate::api::gog::leaderboards::LeaderboardDefinition;
-use crate::api::gog::stats::{FieldValue, Stat, saturate_i64_to_protocol_i32};
+use crate::api::gog::stats::{FieldValue, Stat};
 use crate::api::handlers::context::HandlerContext;
 use crate::api::structs::{AchievementData, DataSource};
 use crate::paths;
@@ -20,30 +20,6 @@ CREATE TABLE IF NOT EXISTS `int_statistic` (`id` INTEGER REFERENCES statistic ( 
 CREATE TABLE IF NOT EXISTS `float_statistic` (`id` INTEGER REFERENCES statistic ( id ) NOT NULL UNIQUE,`value` REAL NOT NULL DEFAULT 0,`default_value` REAL NOT NULL DEFAULT 0,`min_value` REAL,`max_value` REAL,`max_change` REAL,`window` REAL DEFAULT NULL);
 CREATE TABLE IF NOT EXISTS `database_info` (`key` TEXT PRIMARY KEY NOT NULL,`value` TEXT NOT NULL);
 "#;
-
-fn protocol_i32_from_row(row: &SqliteRow, column: &str) -> Result<i32, Error> {
-    let value: i64 = row.try_get(column)?;
-    let saturated = saturate_i64_to_protocol_i32(value);
-    if i64::from(saturated) != value {
-        log::warn!(
-            "Saturating database integer statistic column {column} value {value} to {saturated} to fit GOG Galaxy int32 protocol"
-        );
-    }
-    Ok(saturated)
-}
-
-fn optional_protocol_i32_from_row(row: &SqliteRow, column: &str) -> Result<Option<i32>, Error> {
-    let value: Option<i64> = row.try_get(column)?;
-    Ok(value.map(|raw| {
-        let saturated = saturate_i64_to_protocol_i32(raw);
-        if i64::from(saturated) != raw {
-            log::warn!(
-                "Saturating database integer statistic column {column} value {raw} to {saturated} to fit GOG Galaxy int32 protocol"
-            );
-        }
-        saturated
-    }))
-}
 
 pub async fn setup_connection(client_id: &str, user_id: &str) -> Result<SqlitePool, Error> {
     let databases_path = paths::GAMEPLAY_STORAGE.join(client_id).join(user_id);
@@ -127,11 +103,11 @@ async fn load_statistics(
         let key: String = int_stat.try_get("key")?;
         let increment_only: u8 = int_stat.try_get("increment_only")?;
         let values = FieldValue::Int {
-            value: protocol_i32_from_row(&int_stat, "value")?,
-            default_value: Some(protocol_i32_from_row(&int_stat, "default_value")?),
-            min_value: optional_protocol_i32_from_row(&int_stat, "min_value")?,
-            max_value: optional_protocol_i32_from_row(&int_stat, "max_value")?,
-            max_change: optional_protocol_i32_from_row(&int_stat, "max_change")?,
+            value: int_stat.try_get("value")?,
+            default_value: int_stat.try_get("default_value")?,
+            min_value: int_stat.try_get("min_value")?,
+            max_value: int_stat.try_get("max_value")?,
+            max_change: int_stat.try_get("max_change")?,
         };
         let new_stat = Stat::new(id.to_string(), key, None, increment_only == 1, values);
         stats.push(new_stat)
@@ -276,7 +252,7 @@ pub async fn set_stat_float(
 
     Ok(())
 }
-pub async fn set_stat_int(context: &HandlerContext, stat_id: i64, value: i32) -> Result<(), Error> {
+pub async fn set_stat_int(context: &HandlerContext, stat_id: i64, value: i64) -> Result<(), Error> {
     let database = context.db_connection().await;
     let mut connection = database.acquire().await?;
 
@@ -751,7 +727,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stores_and_loads_saturated_overflowing_int_stats() {
+    async fn stores_and_loads_large_int_stats_verbatim() {
         let pool = memory_db().await;
         let stats = parse_stats_response_json(overflowing_stats_payload()).unwrap();
         set_statistics(pool.clone(), &stats).await.unwrap();
@@ -768,8 +744,8 @@ mod tests {
             } => {
                 assert_eq!(*value, 7);
                 assert_eq!(*min_value, Some(0));
-                assert_eq!(*max_value, Some(i32::MAX));
-                assert_eq!(*max_change, Some(i32::MAX));
+                assert_eq!(*max_value, Some(100000000000));
+                assert_eq!(*max_change, Some(100000000000));
                 assert_eq!(*default_value, Some(0));
             }
             other => panic!("expected int stat, got {other:?}"),
@@ -779,11 +755,17 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(stored_max, i64::from(i32::MAX));
+        let stored_change: i64 =
+            sqlx::query_scalar("SELECT max_change FROM int_statistic WHERE id=42")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_max, 100000000000);
+        assert_eq!(stored_change, 100000000000);
     }
 
     #[tokio::test]
-    async fn saturates_oversized_integers_already_stored_in_sqlite() {
+    async fn preserves_large_integers_already_stored_in_sqlite() {
         let pool = memory_db().await;
         sqlx::query(
             "INSERT INTO statistic VALUES (42, 'distance', 'INT', 0, 0);
@@ -802,18 +784,18 @@ mod tests {
                 max_change,
                 default_value,
             } => {
-                assert_eq!(*value, i32::MAX);
-                assert_eq!(*default_value, Some(i32::MIN));
-                assert_eq!(*min_value, Some(i32::MIN));
-                assert_eq!(*max_value, Some(i32::MAX));
-                assert_eq!(*max_change, Some(i32::MAX));
+                assert_eq!(*value, 100000000000);
+                assert_eq!(*default_value, Some(-100000000000));
+                assert_eq!(*min_value, Some(-100000000000));
+                assert_eq!(*max_value, Some(100000000000));
+                assert_eq!(*max_change, Some(4294967295));
             }
             other => panic!("expected int stat, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn sqlite_integer_columns_can_store_values_beyond_i32() {
+    async fn sqlite_integer_columns_store_values_beyond_i32() {
         let pool = memory_db().await;
         sqlx::query(
             "INSERT INTO statistic VALUES (1, 'distance', 'INT', 0, 0);
@@ -829,13 +811,10 @@ mod tests {
             .unwrap();
         assert_eq!(stored, 100000000000);
 
-        let decoded_as_i32 =
-            sqlx::query_scalar::<_, i32>("SELECT max_value FROM int_statistic WHERE id=1")
-                .fetch_one(&pool)
-                .await;
-        assert!(
-            decoded_as_i32.is_err(),
-            "sqlx should reject decoding 100000000000 as i32"
-        );
+        let loaded = load_statistics(&pool, false).await.unwrap().into_inner();
+        match loaded[0].values() {
+            FieldValue::Int { max_value, .. } => assert_eq!(*max_value, Some(100000000000)),
+            other => panic!("expected int stat, got {other:?}"),
+        }
     }
 }

@@ -6,84 +6,84 @@ use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
-/// GOG Galaxy user integer stats, the Galaxy SDK (`int32_t`), and the
-/// communication-service protobuf (`int32`) all use signed 32-bit integers.
-/// The HTTP API can still emit larger JSON numbers (for example
-/// `max_value = 100000000000`). Those values are saturated into `i32` so a
-/// single out-of-range field cannot fail the entire stats payload.
-pub(crate) fn saturate_i128_to_protocol_i32(value: i128) -> i32 {
-    value.clamp(i32::MIN as i128, i32::MAX as i128) as i32
+/// Integer user stats are stored and exchanged with GOG as JSON numbers that
+/// can exceed signed 32-bit range (for example `max_value = 100000000000`).
+/// Keep the exact `i64` value internally and in SQLite. Values outside `i64`
+/// are saturated so a single extreme field cannot fail the whole payload.
+pub(crate) fn saturate_i128_to_i64(value: i128) -> i64 {
+    value.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 pub(crate) fn saturate_i64_to_protocol_i32(value: i64) -> i32 {
-    saturate_i128_to_protocol_i32(value as i128)
+    value.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-fn saturate_protocol_i32(value: i128, original: &str) -> i32 {
-    let saturated = saturate_i128_to_protocol_i32(value);
+fn saturate_json_i64(value: i128, original: &str) -> i64 {
+    let saturated = saturate_i128_to_i64(value);
     if i128::from(saturated) != value {
         log::warn!(
-            "Saturating integer statistic value {original} to {saturated} to fit GOG Galaxy int32 protocol"
+            "Saturating integer statistic value {original} to {saturated} to fit signed 64-bit storage"
         );
     }
     saturated
 }
 
-fn saturate_f64_to_protocol_i32(value: f64) -> Result<i32, String> {
+fn saturate_f64_to_i64(value: f64) -> Result<i64, String> {
     if !value.is_finite() {
         return Err(format!("non-finite integer statistic value {value}"));
     }
-    if value <= i32::MIN as f64 {
-        if value < i32::MIN as f64 {
+    // i64::MIN is exactly representable in f64; i64::MAX is not and rounds to 2^63.
+    if value <= i64::MIN as f64 {
+        if value < i64::MIN as f64 {
             log::warn!(
-                "Saturating integer statistic value {value} to {} to fit GOG Galaxy int32 protocol",
-                i32::MIN
+                "Saturating integer statistic value {value} to {} to fit signed 64-bit storage",
+                i64::MIN
             );
         }
-        return Ok(i32::MIN);
+        return Ok(i64::MIN);
     }
-    if value >= i32::MAX as f64 {
-        if value > i32::MAX as f64 {
+    if value >= i64::MAX as f64 {
+        if value > i64::MAX as f64 {
             log::warn!(
-                "Saturating integer statistic value {value} to {} to fit GOG Galaxy int32 protocol",
-                i32::MAX
+                "Saturating integer statistic value {value} to {} to fit signed 64-bit storage",
+                i64::MAX
             );
         }
-        return Ok(i32::MAX);
+        return Ok(i64::MAX);
     }
-    Ok(value.trunc() as i32)
+    Ok(value.trunc() as i64)
 }
 
-struct ProtocolI32Visitor;
+struct JsonI64Visitor;
 
-impl<'de> serde::de::Visitor<'de> for ProtocolI32Visitor {
-    type Value = i32;
+impl<'de> serde::de::Visitor<'de> for JsonI64Visitor {
+    type Value = i64;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("an integer statistic value")
     }
 
     fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(saturate_protocol_i32(value as i128, &value.to_string()))
+        Ok(value)
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(saturate_protocol_i32(value as i128, &value.to_string()))
+        Ok(saturate_json_i64(value as i128, &value.to_string()))
     }
 
     fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E> {
-        Ok(saturate_protocol_i32(value, &value.to_string()))
+        Ok(saturate_json_i64(value, &value.to_string()))
     }
 
     fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E> {
-        if value > i32::MAX as u128 {
+        if value > i64::MAX as u128 {
             log::warn!(
-                "Saturating integer statistic value {value} to {} to fit GOG Galaxy int32 protocol",
-                i32::MAX
+                "Saturating integer statistic value {value} to {} to fit signed 64-bit storage",
+                i64::MAX
             );
-            Ok(i32::MAX)
+            Ok(i64::MAX)
         } else {
-            Ok(value as i32)
+            Ok(value as i64)
         }
     }
 
@@ -91,25 +91,25 @@ impl<'de> serde::de::Visitor<'de> for ProtocolI32Visitor {
     where
         E: serde::de::Error,
     {
-        saturate_f64_to_protocol_i32(value).map_err(E::custom)
+        saturate_f64_to_i64(value).map_err(E::custom)
     }
 }
 
-fn deserialize_protocol_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
+fn deserialize_json_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_any(ProtocolI32Visitor)
+    deserializer.deserialize_any(JsonI64Visitor)
 }
 
-fn deserialize_optional_protocol_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+fn deserialize_optional_json_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct OptionalProtocolI32Visitor;
+    struct OptionalJsonI64Visitor;
 
-    impl<'de> serde::de::Visitor<'de> for OptionalProtocolI32Visitor {
-        type Value = Option<i32>;
+    impl<'de> serde::de::Visitor<'de> for OptionalJsonI64Visitor {
+        type Value = Option<i64>;
 
         fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
             formatter.write_str("an optional integer statistic value")
@@ -127,46 +127,46 @@ where
         where
             D: Deserializer<'de>,
         {
-            deserialize_protocol_i32(deserializer).map(Some)
+            deserialize_json_i64(deserializer).map(Some)
         }
 
         fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            ProtocolI32Visitor.visit_i64(value).map(Some)
+            JsonI64Visitor.visit_i64(value).map(Some)
         }
 
         fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            ProtocolI32Visitor.visit_u64(value).map(Some)
+            JsonI64Visitor.visit_u64(value).map(Some)
         }
 
         fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            ProtocolI32Visitor.visit_i128(value).map(Some)
+            JsonI64Visitor.visit_i128(value).map(Some)
         }
 
         fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            ProtocolI32Visitor.visit_u128(value).map(Some)
+            JsonI64Visitor.visit_u128(value).map(Some)
         }
 
         fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
         where
             E: serde::de::Error,
         {
-            ProtocolI32Visitor.visit_f64(value).map(Some)
+            JsonI64Visitor.visit_f64(value).map(Some)
         }
     }
 
-    deserializer.deserialize_any(OptionalProtocolI32Visitor)
+    deserializer.deserialize_any(OptionalJsonI64Visitor)
 }
 
 #[derive(Deserialize, Debug)]
@@ -174,16 +174,16 @@ where
 #[serde(rename_all = "lowercase")]
 pub enum FieldValue {
     Int {
-        #[serde(deserialize_with = "deserialize_protocol_i32")]
-        value: i32,
-        #[serde(deserialize_with = "deserialize_optional_protocol_i32")]
-        min_value: Option<i32>,
-        #[serde(deserialize_with = "deserialize_optional_protocol_i32")]
-        max_value: Option<i32>,
-        #[serde(deserialize_with = "deserialize_optional_protocol_i32")]
-        max_change: Option<i32>,
-        #[serde(deserialize_with = "deserialize_optional_protocol_i32")]
-        default_value: Option<i32>,
+        #[serde(deserialize_with = "deserialize_json_i64")]
+        value: i64,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        min_value: Option<i64>,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        max_value: Option<i64>,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        max_change: Option<i64>,
+        #[serde(deserialize_with = "deserialize_optional_json_i64")]
+        default_value: Option<i64>,
     },
     Float {
         value: f32,
@@ -272,7 +272,7 @@ pub async fn fetch_stats(
 #[serde(untagged)]
 enum UpdateStatRequestValueType {
     Float(f32),
-    Int(i32),
+    Int(i64),
 }
 
 #[derive(Serialize)]
@@ -392,7 +392,7 @@ mod tests {
         )
     }
 
-    fn parse_int_fields(fields: &str) -> (i32, Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
+    fn parse_int_fields(fields: &str) -> (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
         let stats =
             parse_stats_response_json(&int_stat_json(fields)).expect("stats JSON should parse");
         match stats[0].values() {
@@ -416,11 +416,11 @@ mod tests {
                "max_change": 3,
                "default_value": 0"#,
         );
-        assert_eq!(parsed, (12, Some(-5), Some(i32::MAX), Some(3), Some(0)));
+        assert_eq!(parsed, (12, Some(-5), Some(2147483647), Some(3), Some(0)));
     }
 
     #[test]
-    fn saturates_reported_max_value_overflow() {
+    fn preserves_reported_max_value_as_i64() {
         let parsed = parse_int_fields(
             r#""value": 0,
                "min_value": 0,
@@ -428,12 +428,12 @@ mod tests {
                "max_change": null,
                "default_value": 0"#,
         );
-        assert_eq!(parsed.2, Some(i32::MAX));
+        assert_eq!(parsed.2, Some(100000000000));
         assert_eq!(parsed.0, 0);
     }
 
     #[test]
-    fn saturates_integer_fields_outside_i32_range() {
+    fn preserves_integer_fields_inside_i64_range() {
         let parsed = parse_int_fields(&format!(
             r#""value": {},
                "min_value": {},
@@ -444,18 +444,35 @@ mod tests {
             i32::MIN as i64 - 1,
             u32::MAX,
             i64::MAX,
-            u64::MAX
+            i64::MIN
         ));
         assert_eq!(
             parsed,
             (
-                i32::MAX,
-                Some(i32::MIN),
-                Some(i32::MAX),
-                Some(i32::MAX),
-                Some(i32::MAX)
+                i32::MAX as i64 + 1,
+                Some(i32::MIN as i64 - 1),
+                Some(u32::MAX as i64),
+                Some(i64::MAX),
+                Some(i64::MIN)
             )
         );
+    }
+
+    #[test]
+    fn saturates_integer_fields_outside_i64_range() {
+        let parsed = parse_int_fields(&format!(
+            r#""value": {},
+               "min_value": {},
+               "max_value": {},
+               "max_change": null,
+               "default_value": 0"#,
+            u64::MAX,
+            i64::MIN,
+            u64::MAX
+        ));
+        assert_eq!(parsed.0, i64::MAX);
+        assert_eq!(parsed.1, Some(i64::MIN));
+        assert_eq!(parsed.2, Some(i64::MAX));
     }
 
     #[test]
@@ -469,27 +486,18 @@ mod tests {
         );
         assert_eq!(
             parsed,
-            (i32::MIN, Some(i32::MIN), Some(-1), Some(0), Some(-20))
+            (
+                i32::MIN as i64,
+                Some(i32::MIN as i64),
+                Some(-1),
+                Some(0),
+                Some(-20)
+            )
         );
     }
 
     #[test]
-    fn saturates_i64_min_and_values_below_i32_min() {
-        let parsed = parse_int_fields(&format!(
-            r#""value": {},
-               "min_value": {},
-               "max_value": 10,
-               "max_change": null,
-               "default_value": 0"#,
-            i64::MIN,
-            i32::MIN as i64 - 1
-        ));
-        assert_eq!(parsed.0, i32::MIN);
-        assert_eq!(parsed.1, Some(i32::MIN));
-    }
-
-    #[test]
-    fn accepts_integral_floats_and_saturates_large_ones() {
+    fn accepts_integral_floats_and_saturates_beyond_i64() {
         let parsed = parse_int_fields(
             r#""value": 7.0,
                "min_value": 0.0,
@@ -497,11 +505,21 @@ mod tests {
                "max_change": null,
                "default_value": 1.9"#,
         );
-        assert_eq!(parsed, (7, Some(0), Some(i32::MAX), None, Some(1)));
+        assert_eq!(parsed, (7, Some(0), Some(100000000000), None, Some(1)));
+
+        let overflow = parse_int_fields(
+            r#""value": 1e20,
+               "min_value": -1e20,
+               "max_value": 10,
+               "max_change": null,
+               "default_value": 0"#,
+        );
+        assert_eq!(overflow.0, i64::MAX);
+        assert_eq!(overflow.1, Some(i64::MIN));
     }
 
     #[test]
-    fn one_overflowing_stat_does_not_drop_sibling_stats() {
+    fn one_large_stat_does_not_drop_sibling_stats() {
         let payload = r#"{
             "total_count": 2,
             "items": [
@@ -534,7 +552,7 @@ mod tests {
         let stats = parse_stats_response_json(payload).expect("payload should parse");
         assert_eq!(stats.len(), 2);
         match stats[1].values() {
-            FieldValue::Int { max_value, .. } => assert_eq!(*max_value, Some(i32::MAX)),
+            FieldValue::Int { max_value, .. } => assert_eq!(*max_value, Some(100000000000)),
             other => panic!("expected int stat, got {other:?}"),
         }
     }
@@ -573,5 +591,19 @@ mod tests {
         let stats = parse_stats_response_json(payload).expect("float stats should parse");
         assert_eq!(stats.len(), 2);
         assert_eq!(stats[1].window(), &Some(60.0));
+    }
+
+    #[test]
+    fn outbound_int_stat_update_serializes_full_i64_value() {
+        let payload = UpdateStatRequest::new(UpdateStatRequestValueType::Int(100000000000));
+        let json = serde_json::to_value(&payload).expect("update payload should serialize");
+        assert_eq!(json["value"], 100000000000i64);
+    }
+
+    #[test]
+    fn protocol_i32_clamp_happens_only_for_ipc() {
+        assert_eq!(saturate_i64_to_protocol_i32(100000000000), i32::MAX);
+        assert_eq!(saturate_i64_to_protocol_i32(-100000000000), i32::MIN);
+        assert_eq!(saturate_i64_to_protocol_i32(42), 42);
     }
 }
